@@ -1,0 +1,4 @@
+Piano samples in this folder come from the npm package "tonejs-instrument-piano-mp3" (v1.1.2),
+part of tonejs-instruments: https://github.com/Makefully-Studios/tonejs-instruments
+License: MIT (as declared in the package).
+Changes: trimmed to 4.5 seconds with a fade-out, converted to mono, re-encoded at 112 kbps.
