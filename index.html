@@ -253,6 +253,7 @@ input[type=range]::-moz-range-thumb{width:16px;height:16px;border-radius:50%;bac
 </div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
+<script src="vendor/mp4-muxer.js"></script>
 <script>
 {
 'use strict';
@@ -280,6 +281,7 @@ function rules(o) {
 function formatLines(o) {
   return ['〔START〕', '제목: 곡 제목 (15자 이내)', '빠르기: 60~140 사이 숫자', '박자: 4/4']
     .concat(o.tch ? ['빠르기 변화: 9마디 112, ' + Math.max(5, o.bars - 3) + '마디 80'] : []).concat([
+    '(아래 악보' + (o.lyr ? '와 가사는' : '는') + ' 형식만 보여 주는 예시. 예시의 첫마디를 그대로 쓰지 말고, 첫마디부터 새로 지을 것.)',
     '악보:', '미4. 솔8 높은도4 시8 라8 | 솔2 미8 레8 쉼4 | 파8 파8 라4 솔4. 미8 | 레2. 쉼4', '(4마디씩 줄을 바꿔 ' + o.bars + '마디까지)'])
     .concat(o.lyr ? ['가사:', '창밖에비가 / 오면 / 네생각이나 / 서', '(악보와 같은 줄 나눔으로 마디마다)'] : [])
     .concat(['사연: {{char}}가 이 곡을 만든 이유 한 줄', '〔END〕']);
@@ -943,8 +945,8 @@ function wrapText(c, t, max, maxLines) {
   return lines;
 }
 function fitText(c, t, max) { if (c.measureText(t).width <= max) return t; while (t.length > 1 && c.measureText(t + '…').width > max) t = t.slice(0, -1); return t + '…'; }
-function frame(c, t0) {
-  const p = posBeat(), act = activeIdx(p), m = 48;
+function frame(c, p, ang) {
+  const act = activeIdx(p), m = 48;
   c.fillStyle = '#f6f2ed'; c.fillRect(0, 0, VW, VH);
   c.save(); rr(c, m, m, VW - m * 2, VH - m * 2, 44); c.fillStyle = '#fffdfa'; c.fill(); c.clip();
   c.textBaseline = 'alphabetic'; c.textAlign = 'left';
@@ -969,7 +971,6 @@ function frame(c, t0) {
   const bx = 790, sy = Math.round(top + (bottom - top - 480) / 2);
   c.save(); c.translate(bx, sy); c.scale(2, 2); strip(c, (VW - m - bx) / 2, p, 194, 52, act, '#fffdfa'); c.restore();
   if (boxImg) c.drawImage(boxImg, bx, sy, 400, 480);
-  const ang = playing ? -(performance.now() - t0) / 2400 * Math.PI * 2 : 0;
   c.save(); c.translate(bx + 208, sy + 274); c.rotate(ang); c.fillStyle = '#f1d9a0';
   c.beginPath(); c.ellipse(0, -30, 18, 32, 0, 0, 7); c.ellipse(0, 30, 18, 32, 0, 0, 7); c.fill();
   c.fillStyle = '#e3bf6e'; c.beginPath(); c.arc(0, 0, 14, 0, 7); c.fill(); c.restore();
@@ -983,8 +984,107 @@ function frame(c, t0) {
   c.restore();
 }
 function stopRec() { clearInterval(recTimer); if (rec && rec.state !== 'inactive') try { rec.stop(); } catch (e) {} if (playing) pause(); }
+/* 한 장씩 그려서 보통 MP4로 묶기 (모바일에서도 길이가 제대로 나오도록) */
+async function pickVideoCfg() {
+  const L = [['avc1.640028', 1920, 1080], ['avc1.4d0028', 1920, 1080], ['avc1.42e028', 1920, 1080], ['avc1.640020', 1280, 720], ['avc1.4d401f', 1280, 720], ['avc1.42e01f', 1280, 720]];
+  for (const [codec, width, height] of L) {
+    const cfg = { codec, width, height, bitrate: width > 1280 ? 6e6 : 4e6, framerate: 30, avc: { format: 'avc' } };
+    try { const r = await VideoEncoder.isConfigSupported(cfg); if (r && r.supported) return cfg; } catch (e) {}
+  }
+  return null;
+}
+async function pickAudioCfg(sampleRate) {
+  const L = [['mp4a.40.2', 'aac'], ['opus', 'opus']];
+  for (const [codec, mux] of L) {
+    const cfg = { codec, sampleRate, numberOfChannels: 2, bitrate: 160000 };
+    try { const r = await AudioEncoder.isConfigSupported(cfg); if (r && r.supported) return { cfg, mux }; } catch (e) {}
+  }
+  return null;
+}
+async function canEncodeMp4() {
+  if (!window.VideoEncoder || !window.AudioEncoder || !window.VideoFrame || !window.AudioData || !window.Mp4Muxer) return null;
+  if (!(window.OfflineAudioContext || window.webkitOfflineAudioContext)) return null;
+  const v = await pickVideoCfg(); if (!v) return null;
+  const a = await pickAudioCfg(48000) || await pickAudioCfg(44100); if (!a) return null;
+  return { v, a };
+}
+async function encodeMp4(vc, cfg) {
+  const sr = cfg.a.cfg.sampleRate, s = 60 / bpmNow(), lead = .1, dur = song.G * s + 2.4;
+  // 1) 소리를 먼저 만들기
+  $('wav-msg').textContent = '소리를 만드는 중이에요…';
+  const OC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  const oc = new OC(2, Math.ceil(sr * dur), sr), out = buildOut(oc);
+  song.notes.forEach(n => { if (n.m != null) voice(oc, out, n.m, lead + n.g * s, n.dur * n.k * s, ps.timbre); });
+  const buf = await oc.startRendering();
+  if (recCancel) return null;
+  // 2) 묶개 준비
+  const { v } = cfg, target = new Mp4Muxer.ArrayBufferTarget();
+  const muxer = new Mp4Muxer.Muxer({ target, video: { codec: 'avc', width: v.width, height: v.height, frameRate: 30 }, audio: { codec: cfg.a.mux, numberOfChannels: 2, sampleRate: sr }, fastStart: 'in-memory', firstTimestampBehavior: 'offset' });
+  let fail = null;
+  const ve = new VideoEncoder({ output: (ch, meta) => muxer.addVideoChunk(ch, meta), error: e => { fail = e; } });
+  ve.configure(v);
+  const ae = new AudioEncoder({ output: (ch, meta) => muxer.addAudioChunk(ch, meta), error: e => { fail = e; } });
+  ae.configure(cfg.a.cfg);
+  // 3) 소리 넣기
+  const L = buf.getChannelData(0), R = buf.getChannelData(1), N = buf.length, step = 4800;
+  for (let i = 0; i < N; i += step) {
+    const n = Math.min(step, N - i), d = new Float32Array(n * 2);
+    d.set(L.subarray(i, i + n), 0); d.set(R.subarray(i, i + n), n);
+    const ad = new AudioData({ format: 'f32-planar', sampleRate: sr, numberOfFrames: n, numberOfChannels: 2, timestamp: Math.round(i / sr * 1e6), data: d });
+    ae.encode(ad); ad.close();
+  }
+  // 4) 화면 한 장씩
+  const c = vc.getContext('2d'), sc = v.width / VW, fps = 30, F = Math.ceil(dur * fps), endT = lead + song.G * s;
+  for (let i = 0; i < F; i++) {
+    if (recCancel || fail) break;
+    const t = i / fps, vt = (t - lead) / s, p = vt <= 0 ? 0 : unwarp(Math.min(vt, song.G + 1));
+    const ang = -Math.min(Math.max(t - lead, 0), endT - lead) / 2.4 * Math.PI * 2;
+    c.setTransform(sc, 0, 0, sc, 0, 0); frame(c, Math.min(p, song.total - 1e-3), ang);
+    const f = new VideoFrame(vc, { timestamp: Math.round(i * 1e6 / fps), duration: Math.round(1e6 / fps) });
+    ve.encode(f, { keyFrame: i % (fps * 2) === 0 }); f.close();
+    if (ve.encodeQueueSize > 6) { while (ve.encodeQueueSize > 2 && !fail) await new Promise(r => setTimeout(r, 4)); }
+    if (i % 6 === 0) { $('wav-msg').textContent = '영상을 만드는 중이에요 · ' + Math.round(i / F * 100) + '% · 이 창을 열어 두세요'; await new Promise(r => setTimeout(r, 0)); }
+  }
+  if (recCancel) { try { ve.close(); ae.close(); } catch (e) {} return null; }
+  if (fail) throw fail;
+  $('wav-msg').textContent = '마무리하는 중이에요…';
+  await ve.flush(); await ae.flush();
+  if (fail) throw fail;
+  ve.close(); ae.close(); muxer.finalize();
+  return new Blob([target.buffer], { type: 'video/mp4' });
+}
+function showVideo(blob, ext, msg) {
+  if (wavFile) URL.revokeObjectURL(wavFile.url);
+  wavFile = { blob, name: (song.title.replace(/[\\/:*?"<>|]/g, '').trim() || 'musicbox') + '.' + ext, url: URL.createObjectURL(blob) };
+  const v = document.createElement('video'); v.className = 'vid'; v.controls = true; v.playsInline = true; v.src = wavFile.url;
+  $('wav-media').textContent = ''; $('wav-media').appendChild(v);
+  const a = $('wav-dl'); a.href = wavFile.url; a.download = wavFile.name; a.textContent = ext.toUpperCase() + ' 내려받기'; a.hidden = false;
+  $('wav-msg').textContent = msg;
+}
 $('btn-mp4').addEventListener('click', async () => {
   if (!song || recording) return;
+  const cfg = await canEncodeMp4().catch(() => null);
+  if (cfg) {
+    const vc = document.createElement('canvas'); vc.width = cfg.v.width; vc.height = cfg.v.height; vc.className = 'vid';
+    $('wav-h').textContent = '영상 만들기'; $('wav-audio').hidden = true; $('wav-dl').hidden = true;
+    $('wav-media').textContent = ''; $('wav-media').appendChild(vc);
+    $('wav-msg').textContent = '준비하는 중이에요…'; $('wav-close').textContent = '그만두기';
+    $('wav').hidden = false;
+    recording = true; recCancel = false;
+    try {
+      if (ensureAC()) await needPiano();
+      if (playing) pause();
+      if (document.fonts && document.fonts.load) await Promise.all([document.fonts.load('700 60px ' + VF), document.fonts.load('600 46px ' + VF)]).catch(() => {});
+      await loadBoxImg().catch(() => {});
+      const blob = await encodeMp4(vc, cfg);
+      if (!blob) { $('wav').hidden = true; toast('영상 만들기를 그만뒀어요'); return; }
+      showVideo(blob, 'mp4', '다 됐어요 · ' + Math.round(blob.size / 1024 / 1024 * 10) / 10 + 'MB');
+    } catch (err) {
+      if (window.console) console.warn(err);
+      $('wav-msg').textContent = '만들지 못했어요. 다시 한 번 눌러 주세요.';
+    } finally { recording = false; $('wav-close').textContent = '닫기'; }
+    return;
+  }
   const vc = document.createElement('canvas');
   if (!window.MediaRecorder || !vc.captureStream || !ensureAC() || !AC.createMediaStreamDestination) { toast('이 브라우저에서는 영상 저장을 할 수 없어요. 크롬이나 사파리에서 열어 주세요.', 3600); return; }
   await needPiano();
@@ -1002,7 +1102,7 @@ $('btn-mp4').addEventListener('click', async () => {
     if (playing) pause();
     pausedAt = 0;
     const c = vc.getContext('2d'); let t0 = performance.now();
-    frame(c, t0);
+    frame(c, 0, 0);
     recDest = AC.createMediaStreamDestination(); master.comp.connect(recDest);
     const stream = new MediaStream([...vc.captureStream(30).getVideoTracks(), ...recDest.stream.getAudioTracks()]);
     const chunks = [];
@@ -1014,7 +1114,7 @@ $('btn-mp4').addEventListener('click', async () => {
     t0 = performance.now(); play(0);
     const total = song.G * 60 / bpmNow() + 2.2, start = performance.now();
     recTimer = setInterval(() => {
-      frame(c, t0);
+      frame(c, posBeat(), playing ? -(performance.now() - t0) / 2400 * Math.PI * 2 : 0);
       const el = (performance.now() - start) / 1000;
       $('wav-msg').textContent = '녹화 중이에요 · ' + fmt(el) + ' / ' + fmt(total) + ' · 끝날 때까지 이 창을 열어 두세요';
       if (el >= total) stopRec();
@@ -1024,12 +1124,7 @@ $('btn-mp4').addEventListener('click', async () => {
     if (recCancel) { $('wav').hidden = true; toast('녹화를 그만뒀어요'); return; }
     const type = (rec.mimeType || mime || 'video/webm').split(';')[0], ext = /mp4/.test(type) ? 'mp4' : 'webm';
     const blob = new Blob(chunks, { type });
-    if (wavFile) URL.revokeObjectURL(wavFile.url);
-    wavFile = { blob, name: (song.title.replace(/[\\/:*?"<>|]/g, '').trim() || 'musicbox') + '.' + ext, url: URL.createObjectURL(blob) };
-    const v = document.createElement('video'); v.className = 'vid'; v.controls = true; v.playsInline = true; v.src = wavFile.url;
-    $('wav-media').textContent = ''; $('wav-media').appendChild(v);
-    const a = $('wav-dl'); a.href = wavFile.url; a.download = wavFile.name; a.textContent = ext.toUpperCase() + ' 내려받기'; a.hidden = false;
-    $('wav-msg').textContent = ext === 'mp4' ? '다 됐어요 · ' + Math.round(blob.size / 1024 / 1024 * 10) / 10 + 'MB' : '이 브라우저는 MP4 녹화를 지원하지 않아 WEBM으로 저장했어요. 크롬 최신판이나 사파리에서는 MP4로 저장돼요.';
+    showVideo(blob, ext, ext === 'mp4' ? '다 됐어요 · ' + Math.round(blob.size / 1024 / 1024 * 10) / 10 + 'MB' : '이 브라우저는 MP4 녹화를 지원하지 않아 WEBM으로 저장했어요. 크롬 최신판이나 사파리에서는 MP4로 저장돼요.');
   } catch (err) {
     if (window.console) console.warn(err);
     $('wav-msg').textContent = '녹화하지 못했어요. 다시 한 번 눌러 주세요.';
